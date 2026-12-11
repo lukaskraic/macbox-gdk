@@ -2322,6 +2322,13 @@ pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
     texture_of(memory as usize, &desc, 0)
 }
 
+/// Resolves a cached texture like `texture`, but does not create one when the
+/// cache has no entry. Existing entries still get usage and mip promotion.
+pub(crate) fn cached_texture(resource: This) -> Option<Arc<MetalTexture>> {
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    texture_of_inner(memory as usize, &desc, 0, false)
+}
+
 /// The Metal texture of title texture `resource` read in DXGI format
 /// `dxgi`: its own where Metal views it so, else one of its memory in that
 /// format (block formats of another class), made on first use.
@@ -2457,12 +2464,20 @@ fn needs_mip_promotion(t: &MetalTexture, req_min_mip: u32) -> bool {
     false
 }
 
-fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<MetalTexture>> {
+fn texture_key(memory: usize, desc: &ResourceDesc) -> Option<(MemoryKey, u64)> {
     let class = match pixel(desc) {
         f if format::compressed(f) => format::view_class(f),
         _ => 0,
     };
-    let key = (crate::resource::memory_key(memory as u64, desc)?, class);
+    Some((crate::resource::memory_key(memory as u64, desc)?, class))
+}
+
+fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<MetalTexture>> {
+    texture_of_inner(memory, desc, min_mip, true)
+}
+
+fn texture_of_inner(memory: usize, desc: &ResourceDesc, min_mip: u32, create: bool) -> Option<Arc<MetalTexture>> {
+    let key = texture_key(memory, desc)?;
     let needed = usage_for(desc);
     let shard = texture_shard(memory);
     // Read-only fast path: parallel heap-sync threads avoid serializing on TEXTURES.
@@ -2484,6 +2499,9 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
         }
     }
     let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+    if !create && !map.as_ref().is_some_and(|m| m.contains_key(&key)) {
+        return None;
+    }
     let map = map.get_or_insert_with(HashMap::default);
     let mut more = 0;
     let mut eff_min_mip = min_mip;

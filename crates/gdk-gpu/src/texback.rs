@@ -704,6 +704,16 @@ impl MetalTarget {
     pub(crate) fn new(resource: This) -> Option<MetalTarget> {
         let kind = crate::resource::texture_kind(resource)?;
         let texture = crate::metal::texture::texture(resource)?;
+        Self::with_kind(resource, kind, texture)
+    }
+
+    /// Builds a target for the texture already resolved by the caller.
+    fn from_texture(resource: This, texture: Arc<crate::metal::texture::MetalTexture>) -> Option<MetalTarget> {
+        let kind = crate::resource::texture_kind(resource)?;
+        Self::with_kind(resource, kind, texture)
+    }
+
+    fn with_kind(resource: This, kind: Kind, texture: Arc<crate::metal::texture::MetalTexture>) -> Option<MetalTarget> {
         let refused = |why: std::fmt::Arguments| {
             if first_time(kind, 1) {
                 tracing::warn!(kind = describe(&kind), ?resource, "a texture of a kind copied back is not: {why}");
@@ -898,12 +908,12 @@ pub(crate) fn land_all_metal(backs: &[Arc<MetalBack>]) {
 /// work, which D3D12 has it finish before it maps. Whether it landed.
 #[cfg(windows)]
 pub(crate) fn catch_up_metal(resource: This) -> bool {
-    let Some(texture) = crate::metal::texture::texture(resource) else { return false };
+    let Some(texture) = crate::metal::texture::cached_texture(resource) else { return false };
     if !texture.gpu_written() {
         return false;
     }
     let Some(m) = crate::metal::metal() else { return false };
-    let Some(target) = MetalTarget::new(resource) else { return false };
+    let Some(target) = MetalTarget::from_texture(resource, texture) else { return false };
     let mut stream = crate::metal::Stream::default();
     let Some((back, _held)) = record_metal(&mut stream, target) else { return false };
     let Ok(serial) = m.submit(&mut stream) else { return false };

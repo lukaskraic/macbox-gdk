@@ -4509,6 +4509,86 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_cpu_only_unordered_texture_is_not_created_and_downloaded_on_read() {
+        if crate::metal::metal().is_none() {
+            eprintln!("SKIPPED a_cpu_only_unordered_texture_is_not_created_and_downloaded_on_read: no Metal bridge");
+            return;
+        }
+        crate::texback::force(true);
+        let null = std::ptr::null();
+        let h = heap(1 << 20);
+        let desc = ResourceDesc { flags: UNORDERED, ..texture(64, 64, 16, 1) };
+        let mut r = null;
+        assert_eq!(create_placed(null, h, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut r), S_OK);
+        let (_, at, size) = title_texture(r).expect("texture memory");
+        assert!(crate::metal::texture::cached_texture(r).is_none());
+
+        let no_read = [0usize, 0];
+        let mut out = std::ptr::null_mut();
+        assert_eq!(map(r, 0, no_read.as_ptr().cast(), &mut out), S_OK);
+        assert_eq!(out as usize, at);
+        // SAFETY: this map covers the texture's `size` bytes.
+        unsafe { std::ptr::write_bytes(out, 0xcd, size) };
+        unmap(r, 0, std::ptr::null());
+        assert_eq!(map(r, 0, null.cast(), &mut out), S_OK);
+        // SAFETY: the read map still covers the same `size` bytes.
+        let observed = unsafe { std::slice::from_raw_parts(out, size) }.to_vec();
+        let created = crate::metal::texture::cached_texture(r).is_some();
+        unmap(r, 0, std::ptr::null());
+        crate::texback::force(false);
+        for item in [r, h] {
+            assert_eq!(slot::<Release>(item, 0x10)(item), 0);
+        }
+        assert!(!created, "a CPU-only texture must not be made merely to read it back");
+        assert!(observed.iter().all(|&b| b == 0xcd), "read map overwrote CPU data");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_map_catches_up_a_gpu_written_aliased_texture() {
+        let Some(m) = crate::metal::metal() else {
+            eprintln!("SKIPPED read_map_catches_up_a_gpu_written_aliased_texture: no Metal bridge");
+            return;
+        };
+        crate::texback::force(true);
+        let null = std::ptr::null();
+        let h = heap(1 << 20);
+        let desc = ResourceDesc { flags: UNORDERED, ..texture(64, 64, 16, 1) };
+        let mut a = null;
+        let mut b = null;
+        for out in [&mut a, &mut b] {
+            assert_eq!(create_placed(null, h, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], out), S_OK);
+        }
+        let (layout, at, size) = title_texture(b).expect("alias memory");
+        // SAFETY: this resource's memory lies inside the allocated heap.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0xcd, size) };
+        let mt = crate::metal::texture::texture(a).expect("Metal texture");
+        assert!(std::sync::Arc::ptr_eq(&mt, &crate::metal::texture::cached_texture(b).expect("cached alias")));
+        let pitch = 64 * 8usize;
+        let src = m.new_buffer(pitch * 64).expect("staging");
+        // SAFETY: the buffer contains at least `pitch * 64` writable bytes.
+        unsafe { std::ptr::write_bytes(src.cpu as *mut u8, 0x3c, pitch * 64) };
+        let mut stream = crate::metal::Stream::default();
+        stream.upload(src.handle, 0, pitch as u64, (pitch * 64) as u64, mt.handle, 0, 0, [0, 0, 0], [64, 64, 1]);
+        crate::metal::texture::note_unordered(&mt);
+        let serial = m.submit(&mut stream).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        let mut out = std::ptr::null_mut();
+        assert_eq!(map(b, 0, null.cast(), &mut out), S_OK);
+        let texel = layout.offset(0, 0, 0, 0).unwrap() as usize;
+        // SAFETY: the mapped texture covers the texel's eight bytes.
+        let observed = unsafe { std::slice::from_raw_parts(out.add(texel), 8) }.to_vec();
+        unmap(b, 0, null.cast());
+        crate::texback::force(false);
+        m.release(src.handle);
+        for item in [a, b, h] {
+            assert_eq!(slot::<Release>(item, 0x10)(item), 0);
+        }
+        assert_eq!(observed, [0x3c; 8]);
+    }
+
     /// A texture the GPU wrote before the title first maps it to read it
     /// is caught up at that map: its texels are in title memory when `Map`
     /// returns. A CPU-fed one (no render target or unordered access) keeps
