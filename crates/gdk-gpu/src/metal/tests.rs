@@ -20,6 +20,32 @@ fn bridge(test: &str) -> Option<&'static Metal> {
     m
 }
 
+/// A stream with newer flags must never be accepted by an older bridge.
+/// `MACBOX_TEST_OLD_BRIDGE=1` runs the client against an actual ABI-36 bridge;
+/// normally, the current bridge is also checked with a previous-ABI caller.
+#[test]
+fn incompatible_bridge_abi_is_rejected() {
+    if std::env::var("MACBOX_TEST_OLD_BRIDGE").as_deref() == Ok("1") {
+        let err = match super::make() {
+            Ok(_) => panic!("the client accepted an older bridge"),
+            Err(err) => err,
+        };
+        assert!(err.contains("ABI 36") && err.contains(&format!("caller {}", bridge::ABI)), "{err}");
+        return;
+    }
+    let Some(m) = bridge("incompatible_bridge_abi_is_rejected") else { return };
+    // SAFETY: all fields are integers or byte arrays; init checks ABI before
+    // using the zero pointers and returns without initializing on mismatch.
+    let mut args: InitArgs = unsafe { std::mem::zeroed() };
+    args.abi = bridge::ABI - 1;
+    // SAFETY: `args` has the bridge init ABI layout and lives through the call.
+    unsafe { m.bridge.call(Call::Init, &mut args) };
+    assert_eq!(args.ok, 0);
+    assert_eq!(args.abi, bridge::ABI);
+    let err = bridge::text(&args.err);
+    assert!(err.contains(&format!("ABI {}", bridge::ABI)) && err.contains(&format!("caller {}", bridge::ABI - 1)), "{err}");
+}
+
 /// Committed memory of our own, 64 KiB aligned as title memory is.
 struct Memory {
     at: *mut u8,
