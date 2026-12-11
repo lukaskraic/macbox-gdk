@@ -112,6 +112,11 @@ pub(crate) struct BufferDownload {
     src_ptr: *const u8,
     len: usize,
     handle: Handle,
+    row_bytes: usize,
+    row_pitch: usize,
+    rows: usize,
+    slice_pitch: usize,
+    slices: usize,
 }
 
 // SAFETY: `src_ptr` points into the Metal shared buffer `handle`, owned here.
@@ -278,7 +283,27 @@ impl Segment {
             if d.len > 0 {
                 {
                     let _writing = crate::watch::writing(d.dst_va as usize, d.len);
-                    crate::host::copy_mapped(d.dst_va as *mut u8, d.src_ptr, d.len, true);
+                    // Metal writes texels, not the footprint's row or slice
+                    // padding. Never copy those uninitialized staging bytes
+                    // back over the title's buffer.
+                    let contiguous_rows = d.rows == 1 || d.row_bytes == d.row_pitch;
+                    let slice_bytes = (d.rows - 1) * d.row_pitch + d.row_bytes;
+                    if contiguous_rows && (d.slices == 1 || d.slice_pitch == slice_bytes) {
+                        crate::host::copy_mapped(d.dst_va as *mut u8, d.src_ptr, d.len, true);
+                    } else {
+                        for slice in 0..d.slices {
+                            for row in 0..d.rows {
+                                let offset = slice * d.slice_pitch + row * d.row_pitch;
+                                debug_assert!(offset + d.row_bytes <= d.len);
+                                crate::host::copy_mapped(
+                                    d.dst_va.wrapping_add(offset as u64) as *mut u8,
+                                    d.src_ptr.wrapping_add(offset),
+                                    d.row_bytes,
+                                    true,
+                                );
+                            }
+                        }
+                    }
                 }
                 crate::descriptor::metal::mark_shadows_dirty_range(d.dst_va, d.len as u64);
             }
@@ -5333,6 +5358,11 @@ impl Recording {
                     s.barrier();
                     self.note_shadow_buf_range(base as u64 + offset, bytes);
                 } else {
+                    let Some((element, block)) = crate::resource::element(f.format) else { return false };
+                    let Ok(row_bytes) = usize::try_from(u64::from(size[0]).div_ceil(block) * element) else { return false };
+                    let Ok(rows) = usize::try_from(u64::from(size[1]).div_ceil(block)) else { return false };
+                    let Ok(row_pitch) = usize::try_from(pitch) else { return false };
+                    let Ok(slice_pitch) = usize::try_from(image) else { return false };
                     let alloc = (bytes as usize).next_multiple_of(65536);
                     let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed(alloc)) else {
                         return false;
@@ -5352,6 +5382,11 @@ impl Recording {
                         src_ptr: buf.cpu as *const u8,
                         len: bytes as usize,
                         handle: buf.handle,
+                        row_bytes,
+                        row_pitch,
+                        rows,
+                        slice_pitch,
+                        slices: size[2] as usize,
                     });
                 }
                 self.current.keep.push(from);
@@ -6144,6 +6179,86 @@ mod tests {
         let expect = |x: usize, y: usize| if x < 64 { pattern(x, y) } else { 0x55 };
         let wrong = (0..64).flat_map(|y| (0..pitch).map(move |x| (x, y))).filter(|&(x, y)| got[y * pitch + x] != expect(x, y)).count();
         assert_eq!(wrong, 0, "each stencil value must come back, one byte a texel (row 0: {:?})", &got[60..68]);
+    }
+
+    #[test]
+    fn staged_stencil_download_keeps_footprint_padding() {
+        let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
+        let errors_before = m.errors();
+        let tex = test_texture_flags(64, 64, 20, 1, 2);
+        let (src, dst) = (test_buffer(1 << 16), test_buffer(1 << 16));
+        let (src_at, src_len) = buffer_bytes(src).expect("source buffer");
+        let (dst_at, _) = buffer_bytes(dst).expect("destination buffer");
+        crate::metal::memory::wrap(src_at as usize, src_len as usize);
+        const PITCH: usize = 512;
+        let source = unsafe { std::slice::from_raw_parts_mut(src_at, 64 * PITCH) };
+        for y in 0..64 {
+            for x in 0..64 {
+                source[y * PITCH + x] = (x * 7 + y * 13 + 1) as u8;
+            }
+        }
+        unsafe { std::slice::from_raw_parts_mut(dst_at, 64 * PITCH) }.fill(0x55);
+        let footprint = PlacedFootprint { offset: 0, format: 60, width: 64, height: 64, depth: 1, row_pitch: PITCH as u32 };
+        let mut r = Recording::default();
+        assert!(r.copy_region(&CopyLocation::subresource(tex, 1), [0; 3], &CopyLocation::placed(src, footprint), None));
+        assert!(r.copy_region(&CopyLocation::placed(dst, footprint), [0; 3], &CopyLocation::subresource(tex, 1), None));
+        assert_eq!(r.current.buffer_downloads.len(), 1, "destination must use staging");
+        let staged = &r.current.buffer_downloads[0];
+        // SAFETY: this test owns the shared staging allocation, before GPU submission.
+        unsafe { std::ptr::write_bytes(staged.src_ptr as *mut u8, 0xaa, staged.len) };
+        r.close();
+        for seg in &r.done {
+            let serial = m.submit_words(seg.stream.words()).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            seg.finish_downloads();
+        }
+        let got = unsafe { std::slice::from_raw_parts(dst_at, 64 * PITCH) }.to_vec();
+        let errors_after = m.errors();
+        drop(r);
+        crate::metal::memory::unwrap(src_at as usize, 0);
+        crate::object::release_ref(src);
+        crate::object::release_ref(dst);
+        crate::object::release_ref(tex);
+        assert_eq!(errors_after, errors_before, "the GPU must finish without errors");
+        for y in 0..64 {
+            for x in 0..PITCH {
+                let expected = if x < 64 { (x * 7 + y * 13 + 1) as u8 } else { 0x55 };
+                assert_eq!(got[y * PITCH + x], expected, "row {y}, byte {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn staged_download_keeps_row_and_slice_gaps() {
+        for (row_bytes, row_pitch, rows, slice_pitch, slices) in [(3, 8, 3, 32, 2), (4, 4, 3, 12, 2)] {
+            let mut source = vec![0xaa; 64];
+            let mut target = vec![0x55; 64];
+            let mut expected = target.clone();
+            for slice in 0..slices {
+                for row in 0..rows {
+                    let at = slice * slice_pitch + row * row_pitch;
+                    for x in 0..row_bytes {
+                        source[at + x] = (1 + slice * 25 + row * 7 + x) as u8;
+                        expected[at + x] = source[at + x];
+                    }
+                }
+            }
+            let len = (slices - 1) * slice_pitch + (rows - 1) * row_pitch + row_bytes;
+            let mut segment = Segment::default();
+            segment.buffer_downloads.push(BufferDownload {
+                dst_va: target.as_mut_ptr() as u64,
+                src_ptr: source.as_ptr(),
+                len,
+                handle: 0,
+                row_bytes,
+                row_pitch,
+                rows,
+                slice_pitch,
+                slices,
+            });
+            segment.finish_downloads();
+            assert_eq!(target, expected, "pitch={row_pitch}, slice_pitch={slice_pitch}");
+        }
     }
 
     /// A texture download into a buffer invalidates overlapping shadow views.
