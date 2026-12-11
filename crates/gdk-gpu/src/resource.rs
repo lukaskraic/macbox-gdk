@@ -914,6 +914,8 @@ struct Resource {
 /// up once at its map (`crate::texback::catch_up_metal`), as its first read map is.
 #[derive(Default)]
 pub(crate) struct ReadMaps {
+    /// Serializes map/unmap transitions and keeps cold-map catch-up in order.
+    transition: std::sync::Mutex<()>,
     /// Maps not yet unmapped, read or not (D3D12 counts them alike).
     maps: atomic::AtomicU32,
     /// A read map came since `maps` was last 0.
@@ -922,32 +924,53 @@ pub(crate) struct ReadMaps {
     last: atomic::AtomicU64,
 }
 
+#[cfg(test)]
+thread_local! {
+    static READ_MAPS_UNMAP_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 impl ReadMaps {
     /// A `Map` in `frame`; `reads` if it maps to be read. Whether it is a
     /// read map of a cold texture (to catch up).
-    pub(crate) fn map(&self, reads: bool, frame: u64, grace: u64) -> bool {
+    fn with_map(&self, reads: bool, frame: u64, grace: u64, finish: impl FnOnce(bool)) -> bool {
+        let _transition = self.transition.lock().unwrap_or_else(|e| e.into_inner());
         let cold = reads && !self.warm(frame, grace);
         self.maps.fetch_add(1, Relaxed);
         if reads {
-            self.open.store(true, Relaxed);
             self.last.store(frame.saturating_add(1), Relaxed);
+            self.open.store(true, atomic::Ordering::Release);
         }
+        finish(cold);
         cold
+    }
+
+    #[cfg(test)]
+    fn map(&self, reads: bool, frame: u64, grace: u64) -> bool {
+        self.with_map(reads, frame, grace, |_| {})
     }
 
     /// An `Unmap` in `frame`: the last one closes an open read map.
     pub(crate) fn unmap(&self, frame: u64) {
+        let _transition = self.transition.lock().unwrap_or_else(|e| e.into_inner());
         let was = self.maps.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1));
-        if was == Ok(1) && self.open.swap(false, Relaxed) {
+        #[cfg(test)]
+        if was == Ok(1)
+            && let Some(hook) = READ_MAPS_UNMAP_HOOK.with(|hook| hook.borrow_mut().take())
+        {
+            hook();
+        }
+        if was == Ok(1) && self.open.load(Relaxed) {
             self.last.store(frame.saturating_add(1), Relaxed);
+            self.open.store(false, atomic::Ordering::Release);
         }
     }
 
     /// Whether GPU writes in `frame` are copied back: a read map open, or
     /// one closed at most `grace` frames ago.
     pub(crate) fn warm(&self, frame: u64, grace: u64) -> bool {
+        let open = self.open.load(atomic::Ordering::Acquire);
         let last = self.last.load(Relaxed);
-        self.open.load(Relaxed) || (last != 0 && frame.saturating_add(1).saturating_sub(last) <= grace)
+        open || (last != 0 && frame.saturating_add(1).saturating_sub(last) <= grace)
     }
 
     /// Whether it was ever mapped to be read.
@@ -3096,7 +3119,14 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
         // A map with no pointer out only asks for residency: nothing to read.
         let reads = reads && !out.is_null();
         let first = reads && !r.read_maps.ever();
-        let cold = r.read_maps.map(reads, crate::frame::current(), read_grace());
+        r.read_maps.with_map(reads, crate::frame::current(), read_grace(), |cold| {
+            #[cfg(windows)]
+            if cold && crate::metal::on() && crate::texback::wanted(this) {
+                crate::texback::catch_up_metal(this);
+            }
+            #[cfg(not(windows))]
+            let _ = cold;
+        });
         if first {
             tracing::info!(
                 width = r.desc.width,
@@ -3107,12 +3137,6 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
                 "a texture mapped to be read: GPU writes to it are copied back"
             );
         }
-        #[cfg(windows)]
-        if cold && crate::metal::on() && crate::texback::wanted(this) {
-            crate::texback::catch_up_metal(this);
-        }
-        #[cfg(not(windows))]
-        let _ = cold;
     }
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
@@ -3314,6 +3338,85 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_map_stays_open_when_last_unmap_overlaps_a_new_map() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        const GRACE: u64 = 3;
+        let maps = Arc::new(ReadMaps::default());
+        assert!(maps.map(true, 0, GRACE));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let closing = Arc::clone(&maps);
+        let unmapper = std::thread::spawn(move || {
+            READ_MAPS_UNMAP_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                }));
+            });
+            closing.unmap(1);
+        });
+
+        let entered = entered_rx.recv_timeout(Duration::from_secs(5));
+        if entered.is_err() {
+            let _ = release_tx.send(());
+            let _ = unmapper.join();
+            panic!("the unmap did not reach the synchronization point");
+        }
+        let opening = Arc::clone(&maps);
+        let (mapped_tx, mapped_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let mapper = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            mapped_tx.send(opening.map(true, 2, GRACE)).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = mapped_rx.recv_timeout(Duration::from_millis(100));
+        release_tx.send(()).expect("release unmap");
+        unmapper.join().expect("unmap thread");
+        mapper.join().expect("map thread");
+
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)), "a map must wait for the unmap transition");
+        assert_eq!(maps.maps.load(Relaxed), 1, "the new map is still open");
+        assert!(maps.warm(1000, GRACE), "an open read map must never cool");
+    }
+
+    #[test]
+    fn another_read_map_waits_for_cold_catch_up() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+        let maps = Arc::new(ReadMaps::default());
+        let first = Arc::clone(&maps);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (returned_tx, returned_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            first.with_map(true, 0, 3, |cold| {
+                assert!(cold);
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = Arc::clone(&maps);
+        let (started_tx, started_rx) = mpsc::channel();
+        let other = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let cold = second.map(true, 0, 3);
+            returned_tx.send(cold).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = returned_rx.recv_timeout(Duration::from_millis(100));
+        release_tx.send(()).unwrap();
+        reader.join().unwrap();
+        other.join().unwrap();
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)), "a read must wait for catch-up");
+        assert!(!returned_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
 
     /// A texture mapped once and read every frame stays copied back; one
     /// mapped, read and unmapped every frame too; one read rarely is copied
