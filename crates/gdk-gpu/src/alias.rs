@@ -823,12 +823,15 @@ pub struct MetalPhysicalHeap {
 
 impl MetalPhysicalHeap {
     /// Allocates a zeroed, resident shared Metal buffer of `len` bytes
-    /// (64 KiB aligned).
+    /// (64 KiB aligned). Its pages take RAM only once written: a title
+    /// reserves its whole GPU pool of physical pages at start and fills it
+    /// as it streams, and a buffer made at full size would claim all of it
+    /// at once.
     pub fn new(len: usize) -> Option<Self> {
         if len == 0 || !len.is_multiple_of(PAGE) {
             return None;
         }
-        let buf = crate::metal::metal()?.new_buffer(len)?;
+        let buf = crate::metal::metal()?.new_buffer_on_demand(len)?;
         Some(Self {
             handle: buf.handle,
             gpu: buf.gpu,

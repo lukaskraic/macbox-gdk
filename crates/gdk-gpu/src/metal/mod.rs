@@ -404,6 +404,23 @@ impl Metal {
         self.new_buffer_with_flags(len, 1)
     }
 
+    /// Allocates a shared, untracked Metal buffer of `len` zeroed bytes
+    /// (a multiple of 16 KiB), resident until released, whose pages take
+    /// RAM only once written.
+    pub(crate) fn new_buffer_on_demand(&self, len: usize) -> Option<SharedBuffer> {
+        self.new_buffer_with_flags(len, 2)
+    }
+
+    /// The process's physical footprint in bytes (`phys_footprint`, what
+    /// macOS charges the process for, GPU allocations included).
+    #[cfg(test)]
+    pub(crate) fn footprint_bytes(&self) -> Option<u64> {
+        let mut a = MlockOpArgs { op: 4, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::MlockOp, &mut a) };
+        (a.ok != 0).then_some(a.budget_bytes)
+    }
+
     fn new_buffer_with_flags(&self, len: usize, flags: u64) -> Option<SharedBuffer> {
         let mut a = NewBufferArgs { len: len as u64, flags, ..Default::default() };
         // SAFETY: the entry's struct.
